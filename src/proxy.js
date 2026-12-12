@@ -97,10 +97,21 @@ class CcsProxy {
     const { command, args = [], env = {} } = this.options.backend;
     if (!command) throw new Error("backend command is required");
 
+    // POSIX: the backend becomes the leader of its own process group so the
+    // whole tree (the backend and everything it spawned) can be signalled
+    // together on shutdown. Killing only the direct child is what let a
+    // delete command run ~45 more minutes after "stop" in
+    // anthropics/claude-code#99198. Windows has no signal groups: there the
+    // tree is taken down with taskkill /T (see killTree), so no group here.
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...env },
       shell: false,
+      detached: process.platform !== "win32",
+    });
+    this.backendOwnsGroup = process.platform !== "win32";
+    child.on("spawn", () => {
+      this.log("info", `backend pid=${child.pid} group=${this.backendOwnsGroup ? "own" : "inherited"}`);
     });
 
     // Hold backend stdout paused until listeners are wired in the
@@ -516,16 +527,52 @@ class CcsProxy {
     process.stdout.write(JSON.stringify(msg) + "\n");
   }
 
+  // Signal the backend AND its descendants. Always called on shutdown, even
+  // when the direct child already exited: orphaned grandchildren are exactly
+  // what survives a "stop" otherwise. Escalation to SIGKILL only happens
+  // while the direct child was still alive (after it exited, its pid may be
+  // recycled and a later SIGKILL to the group could hit a stranger).
+  killTree(signal) {
+    const pid = this.backend && this.backend.pid;
+    if (!pid) return false;
+    if (process.platform === "win32") {
+      const { spawn: sp } = require("child_process");
+      try {
+        sp("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (!this.backendOwnsGroup) return false;
+    try {
+      process.kill(-pid, signal);
+      this.log("info", `signalled backend process group ${pid} with ${signal}`);
+      return true;
+    } catch (e) {
+      // ESRCH: group already gone. Anything else: fall back to the child only.
+      if (e.code !== "ESRCH") {
+        try {
+          this.backend.kill(signal);
+        } catch {
+          /* ignore */
+        }
+      }
+      return false;
+    }
+  }
+
   shutdown() {
     if (this.stopped) return;
     this.stopped = true;
     this.log("info", "proxy shutting down");
     try {
-      if (!this.backendDead) {
-        this.backend.kill("SIGTERM");
+      const childAlive = !this.backendDead;
+      this.killTree("SIGTERM");
+      if (childAlive) {
         setTimeout(() => {
           try {
-            if (!this.backendDead) this.backend.kill("SIGKILL");
+            if (!this.backendDead) this.killTree("SIGKILL");
           } catch {
             /* ignore */
           }

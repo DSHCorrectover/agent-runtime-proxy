@@ -1,0 +1,82 @@
+name: CI
+
+# Per tools/CI-HARDENING.md. This repo had no CI at all until 2026-12-12, and
+# its self-test was passing the "denied" scenarios for the wrong reason: a
+# missing verifier is fail-closed, so an environment without a real verifier
+# still looked green. The suite now refuses to run without one, and this
+# workflow asserts both directions.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check out the verifier next to this repo (sibling source layout)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: DSHCorrectover/agent-runtime-guard
+          path: agent-runtime-guard
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Self-test and edge tests with the real verifier
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          node --version | tee artifacts/versions.txt
+          node test/run-tests.js 2>&1 | tee artifacts/self-test.txt
+          node test/edge-tests.js 2>&1 | tee artifacts/edge-tests.txt
+      - name: Without a verifier the self-test must refuse to run (anti-false-green)
+        run: |
+          set -euo pipefail
+          rm -rf agent-runtime-guard
+          set +e
+          GUARD_MODULE=/nonexistent/index.js node test/run-tests.js > artifacts/no-verifier.txt 2>&1
+          rc=$?
+          set -e
+          echo "exit=$rc" | tee -a artifacts/no-verifier.txt
+          test "$rc" -eq 2
+          grep -q "SELF-TEST ABORTED" artifacts/no-verifier.txt
+      - name: Packed package contains what was tested
+        run: |
+          set -euo pipefail
+          npm pack --dry-run --json > artifacts/pack.json
+          node -e '
+            const fs = require("fs");
+            const packed = JSON.parse(fs.readFileSync("artifacts/pack.json", "utf8"))[0];
+            const files = packed.files.map((f) => f.path);
+            // tests deliberately do not ship (see "files" in package.json)
+            for (const need of ["package.json", "LICENSE", "src/cli.js", "src/proxy.js", "src/verifier.js",
+                                "src/framing.js"]) {
+              if (!files.includes(need)) { console.error("MISSING IN PACK:", need); process.exit(1); }
+            }
+            console.log("pack ok:", files.length, "files");'
+      - name: Artifact assertion (a green run with no artifacts is worse than a failure)
+        run: |
+          set -euo pipefail
+          test -n "$(ls -A artifacts)"
+          for f in self-test.txt edge-tests.txt no-verifier.txt pack.json; do test -s "artifacts/$f"; done
+          grep -Eq '^[0-9]+/[0-9]+ checks passed$' artifacts/self-test.txt
+          node -e '
+            const out = require("fs").readFileSync("artifacts/self-test.txt", "utf8");
+            const m = out.match(/^([0-9]+)\/([0-9]+) checks passed$/m);
+            if (!m || m[1] !== m[2]) { console.error("not all checks passed:", m && m[0]); process.exit(1); }'
+          node -e '
+            const out = require("fs").readFileSync("artifacts/edge-tests.txt", "utf8");
+            if (/\[FAIL\]/.test(out) || (out.match(/\[PASS\]/g) || []).length < 5) { console.error("edge tests not green"); process.exit(1); }'

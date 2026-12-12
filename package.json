@@ -1,6 +1,6 @@
 {
   "name": "agent-runtime-proxy",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Agent runtime proxy — transparent fail-closed stdio proxy in front of an MCP server (Agent 运行时全栈拦截). Only tools/call is intercepted and verified; denied verdicts, verifier errors and timeouts are never forwarded. Ed25519 receipts. Zero dependencies.",
   "type": "commonjs",
   "bin": {

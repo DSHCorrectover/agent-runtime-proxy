@@ -1,6 +1,6 @@
 # Agent Runtime Proxy · Agent 运行时拦截代理
 
-[**Commercial verification engagements — USD 8,000–15,000, court-ready dossier**](https://dshcorrectover.github.io/correctover-recovery-admission/services.html) · [**Independent audit & conformance**](https://dshcorrectover.github.io/correctover-recovery-admission/services.html)
+[**Commercial verification engagements — court-ready dossier**](https://dshcorrectover.github.io/correctover-recovery-admission/services.html) · [**Independent audit & conformance**](https://dshcorrectover.github.io/correctover-recovery-admission/services.html)
 
 [![npm version](https://img.shields.io/npm/v/agent-runtime-proxy.svg)](https://www.npmjs.com/package/agent-runtime-proxy)
 
@@ -19,6 +19,8 @@ MCP Client  ←stdio→  agent-runtime-proxy  ←stdio→  目标 MCP Server
 - ✅ **放行才转发**，结果在 `result._meta.ccs` 附带 Ed25519 双收据，不动 MCP content 协议
 - ✅ **两模式**：`enforce`（默认真拦）/ `shadow`（全转发，仅标记观测到的拦截，用于灰度）
 - ✅ **零依赖**，纯 Node.js 标准库（Node ≥ 18）
+- ✅ **断开即整树终止**：客户端断开时，后端**及其派生的整棵进程树**一起被终止（POSIX 用独立进程组，Windows 用 `taskkill /T`）——只杀直接子进程，正是“点了停止、删除还继续跑”的那类事故（[anthropics/claude-code#99198](https://github.com/anthropics/claude-code/issues/99198)）
+- ⚠️ 作用边界：进程组只覆盖**没有自己另起进程组**的后代；自己 `setsid`/脱离的后代不在此保证内
 
 ---
 
@@ -53,11 +55,14 @@ agent-runtime-proxy -- <原 MCP server 启动命令>
 代理在拦截时需要一个运行时验证器，按以下顺序自动发现：
 
 1. `--verifier-module` / `CCS_VERIFIER_MODULE` 指定的模块
-2. `require("agent-runtime-guard")`（推荐，与本代理配套）
-3. 旧包 `ccs-mcp-server` 兜底
-4. 相邻项目 `ccs-mcp-server-m8ven-fix/src`（开发环境）
+2. 已安装的 `agent-runtime-guard`（本代理声明的 peer dependency）
+3. 与本仓并排的源码检出 `../agent-runtime-guard/src/index.js`（monorepo / CI 布局）
+4. 旧包 `ccs-mcp-server`
+5. 相邻的旧开发目录 `ccs-mcp-server-m8ven-fix/src`（仅为兼容保留）
 
-自定义模块需导出 `verifyCall(call, policy)`。找不到验证器时默认 fail-closed，不转发。
+收据签名取自验证器模块自身的 `receipts` 导出——**做判定的代码和签名的代码是同一份**。自定义模块需导出 `verifyCall(call, policy)`。找不到验证器时默认 fail-closed，不转发。
+
+> 提示：如果 `npm i agent-runtime-guard` 装到的版本里没有 `verifyCall`（npm 的 `latest` 标签曾指向旧的 0.1.0），用 `--verifier-module` 指向 `agent-runtime-guard` 仓的 `src/index.js`。
 
 ## 选项
 

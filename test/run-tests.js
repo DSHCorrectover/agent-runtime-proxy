@@ -11,6 +11,18 @@
  *   (c) shadow mode: a call the verifier denies is still executed, with a
  *       receipt marking it as observed;
  *   (d) verifier timeout: fail-closed denial, backend never reached.
+ *   (e) process tree: when the client disconnects, the backend AND a
+ *       grandchild it spawned are both gone (anchor: the delete that ran
+ *       ~45 more minutes after "stop" in anthropics/claude-code#99198).
+ *
+ * Anti-false-green rule: a missing verifier is fail-closed, which would make
+ * the "denied" scenarios pass for the wrong reason. The self-test therefore
+ * REFUSES TO RUN unless it can load a real verifier module, and asserts that
+ * the denial came from that verifier (Security dimension failed, receipt
+ * signature valid) rather than from the proxy's fail-closed fallback.
+ *
+ * Verifier lookup: $GUARD_MODULE, else the installed agent-runtime-guard,
+ * else ../agent-runtime-guard/src/index.js (sibling checkout).
  *
  * Run: node test/run-tests.js
  */
@@ -26,6 +38,35 @@ const HANGER = path.join(__dirname, "hanging-verifier.js");
 const WORK = path.join(__dirname, "work");
 
 fs.mkdirSync(WORK, { recursive: true });
+
+function resolveGuardModule() {
+  const candidates = [
+    process.env.GUARD_MODULE,
+    "agent-runtime-guard",
+    path.join(ROOT, "..", "agent-runtime-guard", "src", "index.js"),
+  ].filter(Boolean);
+  for (const cand of candidates) {
+    try {
+      const resolved = require.resolve(cand);
+      const mod = require(resolved);
+      if (typeof mod.verifyCall === "function" && mod.receipts?.signReceipt) return resolved;
+    } catch {
+      /* try next */
+    }
+  }
+  return null;
+}
+
+const GUARD_MODULE = resolveGuardModule();
+if (!GUARD_MODULE) {
+  process.stderr.write(
+    "SELF-TEST ABORTED: no verifier module found (set GUARD_MODULE or check out " +
+    "agent-runtime-guard next to this repo). Running without one would pass the " +
+    "denied scenarios for the wrong reason (fail-closed), i.e. a false green.\n"
+  );
+  process.exit(2);
+}
+const GUARD = require(GUARD_MODULE);
 
 // ---------------------------------------------------------------- helpers
 
@@ -110,10 +151,11 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function startProxy({ mode, verifierModule, timeoutMs, name }) {
+function startProxy({ mode, verifierModule, timeoutMs, name, grandchild }) {
   const touchFile = path.join(WORK, `${name}-touch.txt`);
   const pidFile = path.join(WORK, `${name}-mock.pid`);
-  for (const f of [touchFile, pidFile]) {
+  const gcFile = path.join(WORK, `${name}-grandchild.txt`);
+  for (const f of [touchFile, pidFile, gcFile]) {
     try {
       fs.unlinkSync(f);
     } catch {
@@ -123,16 +165,22 @@ function startProxy({ mode, verifierModule, timeoutMs, name }) {
 
   const args = ["--mode", mode];
   if (verifierModule) args.push("--verifier-module", verifierModule);
+  else args.push("--verifier-module", GUARD_MODULE);
   if (timeoutMs) args.push("--verify-timeout-ms", String(timeoutMs));
   args.push("--", process.execPath, MOCK);
 
   const child = spawn(process.execPath, [CLI, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, MOCK_TOUCH_FILE: touchFile, MOCK_PID_FILE: pidFile },
+    env: {
+      ...process.env,
+      MOCK_TOUCH_FILE: touchFile,
+      MOCK_PID_FILE: pidFile,
+      ...(grandchild ? { MOCK_GRANDCHILD_FILE: gcFile } : {}),
+    },
   });
 
   const peer = new Peer(child, name);
-  return { child, peer, touchFile, pidFile };
+  return { child, peer, touchFile, pidFile, gcFile };
 }
 
 async function stopProxy(setup) {
@@ -211,13 +259,27 @@ async function testEnforceDenied() {
     await sleep(200); // make sure no late delivery reaches the backend
     touchMissing = !fs.existsSync(setup.touchFile);
 
+    const v = res.result?._meta?.ccs?.verification;
     const receiptOk =
-      res.result?._meta?.ccs?.verification?.verdict === "denied" &&
-      !!res.result?._meta?.ccs?.verification?.evidence_hash;
+      v?.verdict === "denied" &&
+      !!v?.evidence_hash &&
+      // the VERIFIER denied it (Security dimension failed with a reason), not
+      // the proxy's fail-closed fallback
+      v?.dimensions?.Security?.status === "fail" &&
+      !/proxy_fail_closed|verifier_unavailable/.test(String(v?.denied_by || ""));
+
+    const denialSigValid = (() => {
+      try {
+        return GUARD.receipts.verifyReceipt(v).valid === true;
+      } catch {
+        return false;
+      }
+    })();
 
     check("(a) enforce: denied call intercepted", !!blocked, "isError + ccs denied receipt");
     check("(a) enforce: denied call never reached backend", touchMissing, "no touch file created");
-    check("(a) enforce: signed denial receipt present", !!receiptOk);
+    check("(a) enforce: denial came from the verifier (not fail-closed fallback)", !!receiptOk);
+    check("(a) enforce: denial receipt Ed25519 signature valid", denialSigValid);
   } catch (e) {
     check("(a) enforce denied", false, e.message);
   } finally {
@@ -255,17 +317,8 @@ async function testEnforceAllowed() {
     // Independently verify the Ed25519 signature with the receipts module.
     let sigValid = false;
     try {
-      // eslint-disable-next-line global-require
-      const receipts = require(path.join(
-        ROOT,
-        "..",
-        "ccs-mcp-server-m8ven-fix",
-        "src",
-        "receipts.js"
-      ));
-      const v = receipts.verifyReceipt(execution);
-      sigValid = v.valid === true;
-    } catch (e) {
+      sigValid = GUARD.receipts.verifyReceipt(execution).valid === true;
+    } catch {
       sigValid = false;
     }
 
@@ -281,6 +334,59 @@ async function testEnforceAllowed() {
       cleanup.mockPid && !cleanup.mockAlive,
       cleanup.mockPid ? `mock pid ${cleanup.mockPid} alive=${cleanup.mockAlive}` : "no mock pid"
     );
+  }
+}
+
+function isAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function testTreeCleanup() {
+  const name = "e-tree-kill";
+  const gcFile = path.join(WORK, `${name}-grandchild.txt`);
+  let gcPid = null;
+  try {
+    const setup = startProxy({ mode: "enforce", name, grandchild: true });
+    try {
+      await setup.peer.initialize();
+      setup.peer.notify("notifications/initialized", {});
+      for (let i = 0; i < 100 && !gcPid; i += 1) {
+        await sleep(50);
+        try {
+          gcPid = Number(fs.readFileSync(gcFile, "utf8").split(" ")[0]) || null;
+        } catch {
+          /* not yet */
+        }
+      }
+      expect(gcPid, "grandchild never wrote a heartbeat");
+      expect(isAlive(gcPid), "grandchild died before the test");
+      await sleep(100); // let it heart-beat, then stop the client
+    } finally {
+      await stopProxy(setup);
+    }
+  } catch (e) {
+    check("(e) tree: setup", false, e.message);
+  }
+  if (gcPid) {
+    let alive = true;
+    for (let i = 0; i < 40; i += 1) {
+      alive = isAlive(gcPid);
+      if (!alive) break;
+      await sleep(50);
+    }
+    check("(e) tree: grandchild terminated when the client disconnected", !alive, `grandchild pid ${gcPid} alive=${alive}`);
+    if (alive) {
+      try {
+        process.kill(gcPid, "SIGKILL");
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -368,6 +474,7 @@ async function main() {
   await testEnforceAllowed();
   await testShadow();
   await testVerifierTimeout();
+  await testTreeCleanup();
 
   const failed = results.filter((r) => !r.ok);
   process.stderr.write("\n-----------------------\n");

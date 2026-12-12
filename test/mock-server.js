@@ -123,5 +123,18 @@ function handle(req) {
 if (process.env.MOCK_PID_FILE) {
   fs.writeFileSync(process.env.MOCK_PID_FILE, String(process.pid));
 }
+
+// Optionally start a long-lived grandchild (see grandchild.js): the thing
+// that outlives the backend unless the whole process tree is terminated.
+if (process.env.MOCK_GRANDCHILD_FILE) {
+  const { spawn } = require("child_process");
+  const path = require("path");
+  const gc = spawn(process.execPath, [path.join(__dirname, "grandchild.js")], {
+    stdio: "ignore",
+    env: process.env,
+  });
+  gc.unref();
+  process.stderr.write(`[mock-server] spawned grandchild pid=${gc.pid}\n`);
+}
 process.stderr.write(`[mock-server] pid=${process.pid} started\n`);
 process.stdin.on("close", () => process.exit(0));

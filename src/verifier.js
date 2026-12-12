@@ -3,13 +3,21 @@
 /**
  * CCS verifier adapter.
  *
- * The proxy reuses the pure verifyCall implementation from ccs-mcp-server
- * (NOT a child process — a direct in-process function call, so there is no
- * extra JSON-RPC hop). The default resolution order:
+ * The proxy reuses a pure verifyCall implementation (agent-runtime-guard;
+ * NOT a child process — a direct in-process function call, so there is no
+ * extra JSON-RPC hop). Resolution order:
  *
  *   1. explicit module path from options/--verifier-module
- *   2. ../ccs-mcp-server-m8ven-fix/src/index.js next to this project
- *   3. require.resolve("ccs-mcp-server") (a declared dependency, if installed)
+ *   2. require.resolve("agent-runtime-guard") (the declared peer dependency)
+ *   3. ../agent-runtime-guard/src/index.js — sibling source checkout (monorepo/CI)
+ *   4. require.resolve("ccs-mcp-server") (legacy name)
+ *   5. ../ccs-mcp-server-m8ven-fix/src/index.js (legacy dev layout, compat only)
+ *
+ * Receipts signing is taken from the verifier module's own `receipts` export,
+ * so the signature and the verdict always come from the same code. Until
+ * 2026-12-12 receipts were looked up ONLY in the legacy sibling directory:
+ * on any machine without it every receipt was unsigned, and tests needing a
+ * real verifier "passed" only because a missing verifier is fail-closed.
  *
  * A custom module must export either { verifyCall(call, policy) -> receipt }
  * or { verify(call, policy, ctx) -> receipt|Promise<receipt> }.
@@ -27,46 +35,40 @@ const DEFAULT_CCS_DIR = path.join(__dirname, "..", "..", "ccs-mcp-server-m8ven-f
 const GUARD_PACKAGE = "agent-runtime-guard";
 
 function loadVerifierModule(explicitPath) {
-  const tried = [];
-
   if (explicitPath) {
-    tried.push(explicitPath);
     // eslint-disable-next-line global-require
-    return { mod: require(path.resolve(explicitPath)), source: explicitPath };
+    return { mod: require(path.resolve(explicitPath)), source: path.resolve(explicitPath) };
   }
 
-  const indexPath = path.join(DEFAULT_CCS_DIR, "index.js");
-  tried.push(indexPath);
-  try {
-    // eslint-disable-next-line global-require
-    return { mod: require(indexPath), source: indexPath };
-  } catch (e) {
-    // fall through
-  }
-
-  try {
-    // eslint-disable-next-line global-require
-    const mod = require(GUARD_PACKAGE);
-    return { mod, source: GUARD_PACKAGE };
-  } catch (e) {
-    tried.push(GUARD_PACKAGE);
+  const candidates = [
+    GUARD_PACKAGE,
+    // sibling source checkout (monorepo / CI layout where nothing is installed)
+    path.join(__dirname, "..", "..", "agent-runtime-guard", "src", "index.js"),
+    "ccs-mcp-server", // legacy package name
+    // legacy dev layout: kept only for backwards compatibility
+    path.join(DEFAULT_CCS_DIR, "index.js"),
+  ];
+  const tried = [];
+  for (const cand of candidates) {
     try {
+      const resolved = require.resolve(cand);
       // eslint-disable-next-line global-require
-      const mod = require("ccs-mcp-server");
-      return { mod, source: "ccs-mcp-server" };
-    } catch (e2) {
-      tried.push("ccs-mcp-server");
-      const err = new Error(
-        `Verifier module not found. Tried: ${tried.join(", ")}. ` +
-        `Set --verifier-module or CCS_VERIFIER_MODULE. Original error: ${e2.message}`
-      );
-      err.code = "CCS_VERIFIER_MISSING";
-      throw err;
+      return { mod: require(resolved), source: resolved };
+    } catch {
+      tried.push(cand);
     }
   }
+  const err = new Error(
+    `Verifier module not found. Tried: ${tried.join(", ")}. ` +
+    `Install the peer dependency (npm i agent-runtime-guard), point ` +
+    `--verifier-module / CCS_VERIFIER_MODULE at a verifier, or check out ` +
+    `agent-runtime-proxy and agent-runtime-guard side by side.`
+  );
+  err.code = "CCS_VERIFIER_MISSING";
+  throw err;
 }
 
-function loadReceipts(explicitPath) {
+function loadReceipts(explicitPath, verifierMod) {
   if (explicitPath === false) return null;
   if (explicitPath) {
     try {
@@ -75,6 +77,10 @@ function loadReceipts(explicitPath) {
     } catch {
       return null;
     }
+  }
+  // Same code that verified the call signs the receipt.
+  if (verifierMod && verifierMod.receipts && typeof verifierMod.receipts.signReceipt === "function") {
+    return verifierMod.receipts;
   }
   try {
     // eslint-disable-next-line global-require
@@ -108,7 +114,8 @@ function createVerifier(options = {}) {
             options.modulePath || process.env.CCS_VERIFIER_MODULE
           );
           const receipts = loadReceipts(
-            options.receiptsPath !== undefined ? options.receiptsPath : undefined
+            options.receiptsPath !== undefined ? options.receiptsPath : undefined,
+            mod
           );
           const verifyFn =
             typeof mod.verify === "function"
