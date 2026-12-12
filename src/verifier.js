@@ -9,9 +9,10 @@
  *
  *   1. explicit module path from options/--verifier-module
  *   2. require.resolve("agent-runtime-guard") (the declared peer dependency)
- *   3. ../agent-runtime-guard/src/index.js — sibling source checkout (monorepo/CI)
- *   4. require.resolve("ccs-mcp-server") (legacy name)
- *   5. ../ccs-mcp-server-m8ven-fix/src/index.js (legacy dev layout, compat only)
+ *   3. ../agent-runtime-guard/src/index.js — sibling source checkout (monorepo)
+ *   4. <repo>/agent-runtime-guard/src/index.js — nested checkout (GitHub Actions)
+ *   5. require.resolve("ccs-mcp-server") (legacy name)
+ *   6. ../ccs-mcp-server-m8ven-fix/src/index.js (legacy dev layout, compat only)
  *
  * Receipts signing is taken from the verifier module's own `receipts` export,
  * so the signature and the verdict always come from the same code. Until
@@ -43,7 +44,10 @@ function loadVerifierModule(explicitPath) {
   const candidates = [
     GUARD_PACKAGE,
     // sibling source checkout (monorepo / CI layout where nothing is installed)
+    // sibling checkout: ../agent-runtime-guard (monorepo / local dev)
     path.join(__dirname, "..", "..", "agent-runtime-guard", "src", "index.js"),
+    // nested checkout: <repo>/agent-runtime-guard (GitHub Actions workspace)
+    path.join(__dirname, "..", "agent-runtime-guard", "src", "index.js"),
     "ccs-mcp-server", // legacy package name
     // legacy dev layout: kept only for backwards compatibility
     path.join(DEFAULT_CCS_DIR, "index.js"),

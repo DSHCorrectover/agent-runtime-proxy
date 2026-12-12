@@ -22,7 +22,8 @@
  * signature valid) rather than from the proxy's fail-closed fallback.
  *
  * Verifier lookup: $GUARD_MODULE, else the installed agent-runtime-guard,
- * else ../agent-runtime-guard/src/index.js (sibling checkout).
+ * else ../agent-runtime-guard/src/index.js (sibling checkout), else a nested
+ * agent-runtime-guard/ checkout inside this repo (GitHub Actions workspace).
  *
  * Run: node test/run-tests.js
  */
@@ -44,6 +45,7 @@ function resolveGuardModule() {
     process.env.GUARD_MODULE,
     "agent-runtime-guard",
     path.join(ROOT, "..", "agent-runtime-guard", "src", "index.js"),
+    path.join(ROOT, "agent-runtime-guard", "src", "index.js"), // nested checkout (CI)
   ].filter(Boolean);
   for (const cand of candidates) {
     try {
